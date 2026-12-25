@@ -42,10 +42,11 @@ jobs:
         PROXY_URL: ${{ secrets.PROXY_URL }}
         PROXY_CHAIN_URL: ${{ secrets.PROXY_CHAIN_URL }}
       run: |
-        python3 -m pip install pyyaml requests pysocks
+        python3 -m pip install -q pyyaml requests pysocks
 
-        python3 - << 'EOF'
+        python3 -u - << 'EOF'
         import os, sys, json, yaml, requests
+        from concurrent.futures import ThreadPoolExecutor
 
         token = os.environ.get("CODEBERG_TOKEN", "").strip()
         url = os.environ.get("CODEBERG_FILE_URL", "").strip()
@@ -53,34 +54,33 @@ jobs:
 
         if not token or not url:
             if fallback_proxy:
-                print("ℹ️ 未配置 Codeberg，沿用原 PROXY_URL。")
+                print("ℹ️ 未配置 Codeberg，沿用原 PROXY_URL。", flush=True)
                 sys.exit(0)
-            print("⚠️ 未配置 Codeberg 且未配置 PROXY_URL，跳过 sing-box。")
+            print("⚠️ 未配置 Codeberg 且未配置 PROXY_URL，跳过 sing-box。", flush=True)
             sys.exit(0)
 
-        print("📥 正在从 Codeberg 拉取 hy.yaml 节点列表...")
+        print("📥 正在从 Codeberg 拉取 hy.yaml 节点列表...", flush=True)
         try:
             r = requests.get(
                 url,
                 headers={"Authorization": f"token {token}", "Accept": "application/json, text/plain, */*"},
-                timeout=15
+                timeout=(5, 10)
             )
             r.raise_for_status()
             data = yaml.safe_load(r.text) or {}
             proxies_list = data.get("proxies", [])
         except Exception as e:
-            print(f"❌ 拉取/解析 Codeberg hy.yaml 失败: {e}")
+            print(f"❌ 拉取/解析 Codeberg hy.yaml 失败: {e}", flush=True)
             sys.exit(1 if not fallback_proxy else 0)
 
         if not proxies_list:
-            print("⚠️ hy.yaml 中 proxies 为空。")
+            print("⚠️ hy.yaml 中 proxies 为空。", flush=True)
             sys.exit(1 if not fallback_proxy else 0)
 
-        print(f"🔍 共读取到 {len(proxies_list)} 个代理，开始测活（验证出口 IP + KataBump 登录页可达性）...")
-        healthy_nodes = []
-        first_proxy_url = None
+        print(f"🔍 共读取到 {len(proxies_list)} 个代理，开始并发测活（凑够 5 个即停）...", flush=True)
 
-        for idx, p in enumerate(proxies_list, 1):
+        def check_node(item):
+            idx, p = item
             name = p.get("name", f"Node-{idx}")
             ptype = str(p.get("type", "http")).lower()
             server = p.get("server")
@@ -90,42 +90,35 @@ jobs:
             tls = bool(p.get("tls", False))
 
             if not server or not port:
-                continue
+                return None, None, f"[{idx}/{len(proxies_list)}] {name}: ⚠️ 缺少 server/port 跳过"
 
             if ptype in ("socks", "socks5"):
-                req_scheme = "socks5h"
-                uri_scheme = "socks5"
+                req_scheme, uri_scheme = "socks5h", "socks5"
             else:
-                req_scheme = "https" if tls else "http"
-                uri_scheme = req_scheme
+                req_scheme = uri_scheme = "https" if tls else "http"
 
             auth = f"{user}:{pwd}@" if (user or pwd) else ""
             req_url = f"{req_scheme}://{auth}{server}:{port}"
             uri_url = f"{uri_scheme}://{auth}{server}:{port}"
             test_proxies = {"http": req_url, "https": req_url}
 
-            print(f"[{idx}/{len(proxies_list)}] 测试 {name} ({server}:{port}) ...", end=" ")
             try:
-                # 1. 验证基础连通与出口 IP
-                ip_resp = requests.get("https://ipv4.icanhazip.com", proxies=test_proxies, timeout=8)
+                ip_resp = requests.get("https://ipv4.icanhazip.com", proxies=test_proxies, timeout=(4, 5))
                 ip_text = ip_resp.text.strip()
                 if ip_resp.status_code != 200 or not ip_text:
-                    print(f"❌ IP 探测异常 ({ip_resp.status_code})")
-                    continue
+                    return None, None, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ❌ IP 探测异常 ({ip_resp.status_code})"
 
-                # 2. 验证能否连到 KataBump（CF 盾对 requests 可能返回 200/302/403，均视为边缘可达；超时/连接错/5xx 才淘汰）
                 kb_resp = requests.get(
                     "https://dashboard.katabump.com/auth/login",
                     proxies=test_proxies,
-                    timeout=10,
+                    timeout=(4, 6),
+                    allow_redirects=False,
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
                 )
                 if kb_resp.status_code >= 500:
-                    print(f"❌ 目标返回 {kb_resp.status_code}")
-                    continue
+                    return None, None, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ❌ 目标返回 {kb_resp.status_code}"
 
-                print(f"✅ 可用 (IP: {ip_text}, HTTP {kb_resp.status_code})")
-                healthy_nodes.append({
+                node_obj = {
                     "name": name,
                     "type": ptype,
                     "server": server,
@@ -133,23 +126,41 @@ jobs:
                     "username": user,
                     "password": pwd,
                     "tls": tls,
-                })
-                if not first_proxy_url:
-                    first_proxy_url = uri_url
+                }
+                return node_obj, uri_url, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ✅ 可用 (IP: {ip_text}, HTTP {kb_resp.status_code})"
             except Exception as e:
-                print(f"❌ 超时/连接失败")
+                return None, None, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ❌ 超时/失败 ({type(e).__name__})"
+
+        healthy_nodes = []
+        first_proxy_url = None
+        BATCH_SIZE = 8
+        MAX_NEEDED = 5
+
+        for start in range(0, len(proxies_list), BATCH_SIZE):
+            batch = list(enumerate(proxies_list[start:start + BATCH_SIZE], start + 1))
+            with ThreadPoolExecutor(max_workers=BATCH_SIZE) as ex:
+                results = list(ex.map(check_node, batch))
+            for node_obj, uri_url, msg in results:
+                print(msg, flush=True)
+                if node_obj:
+                    healthy_nodes.append(node_obj)
+                    if not first_proxy_url:
+                        first_proxy_url = uri_url
+            if len(healthy_nodes) >= MAX_NEEDED:
+                print(f"✨ 已收集到 {len(healthy_nodes)} 个可用节点，提前结束测活！", flush=True)
+                break
 
         if not healthy_nodes:
-            print("❌ hy.yaml 中所有节点均未能通过连通性测试！")
+            print("❌ hy.yaml 中所有节点均未能通过连通性测试！", flush=True)
             sys.exit(1)
 
         with open("pool.json", "w", encoding="utf-8") as f:
             json.dump(healthy_nodes, f, indent=2, ensure_ascii=False)
 
-        print(f"🎉 已筛出 {len(healthy_nodes)} 个可用节点写入 pool.json（app.py 失败时会自动按序切换）。")
+        print(f"🎉 已筛出 {len(healthy_nodes)} 个可用节点写入 pool.json。", flush=True)
         github_env = os.environ.get("GITHUB_ENV")
         if github_env and first_proxy_url:
-            print(f"::add-mask::{first_proxy_url}")
+            print(f"::add-mask::{first_proxy_url}", flush=True)
             with open(github_env, "a", encoding="utf-8") as f:
                 f.write(f"PROXY_URL={first_proxy_url}\n")
         EOF
@@ -205,21 +216,6 @@ jobs:
             exit 1
           fi
         fi
-
-    - name: Run Renew Script
-      env:
-        USERS_JSON: ${{ secrets.USERS_JSON }}
-        # 优先使用上面从 Codeberg 生成并写入 env 的 PROXY_URL，避免被空的 secrets.PROXY_URL 覆盖
-        PROXY_URL: ${{ env.PROXY_URL || secrets.PROXY_URL }}
-        PROXY_CHAIN_URL: ${{ secrets.PROXY_CHAIN_URL }}
-        PROXY_SERVER: http://127.0.0.1:8080
-        IS_PROXY: "true"
-        TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        # 可选：最多轮询几个节点（默认是 min(5, 节点总数)）
-        NODE_ATTEMPTS: "5"
-      run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 app.py
-
     # [根因] 把本次 run 更新后的 renew_state.json 存回（run_id 唯一键，供下次 restore）。
     # always(): 即使续期失败也留续状态，避免重跑挖掉已续记记录。
     - name: Save renew-state cache
