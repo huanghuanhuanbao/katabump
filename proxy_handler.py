@@ -332,21 +332,37 @@ def _load_pool():
 
 
 def _build_pool_outbounds(base_out, pool_nodes):
-    """Expand a base outbound into one outbound per pool node + urltest group.
-
-    Works for anytls AND http/socks/residential proxies:
-    - each pool node carries its own server + port (residential pool) or only port (shared anytls)
-    - credentials (password/fingerprint) come from the base outbound / PROXY_URL secrets
-    - pool.json must hold NO passwords (public repo safe).
-    """
+    """Expand a base outbound into one outbound per pool node + urltest group."""
     outbounds = []
     for i, node in enumerate(pool_nodes, 1):
         ob = json.loads(json.dumps(base_out))  # deep copy
         ob["tag"] = f"node-{i}"
+        if node.get("type"):
+            t = str(node["type"]).lower()
+            ob["type"] = "socks" if t in ("socks", "socks5") else t
+            if ob["type"] == "socks":
+                ob["version"] = "5"
+            else:
+                ob.pop("version", None)
         if node.get("port"):
             ob["server_port"] = int(node["port"])
         if node.get("server"):
             ob["server"] = node["server"]
+        if "username" in node:
+            if node["username"]:
+                ob["username"] = str(node["username"])
+            else:
+                ob.pop("username", None)
+        if "password" in node:
+            if node["password"]:
+                ob["password"] = str(node["password"])
+            else:
+                ob.pop("password", None)
+        if "tls" in node:
+            if node["tls"]:
+                ob["tls"] = {"enabled": True}
+            else:
+                ob.pop("tls", None)
         if node.get("sni"):
             ob.setdefault("tls", {}).setdefault("enabled", True)
             ob["tls"]["server_name"] = node["sni"]
