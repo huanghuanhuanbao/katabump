@@ -35,12 +35,13 @@ jobs:
         pip install seleniumbase requests
         seleniumbase install chromedriver
 
-    - name: 🚀 运行续期任务（Codeberg 多节点自动故障转移）
+    - name: 🚀 运行续期任务（单账号分流 + sing-box 目标站测活）
       env:
         CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
         CODEBERG_FILE_URL: ${{ secrets.CODEBERG_FILE_URL }}
-        PROXY_URL: ${{ secrets.PROXY_URL }}
         USERS_JSON: ${{ secrets.USERS_JSON }}
+        KATABUMP_EMAIL: ${{ secrets.KATABUMP_EMAIL }}
+        KATABUMP_PASSWORD: ${{ secrets.KATABUMP_PASSWORD }}
         TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         PROXY_SERVER: http://127.0.0.1:8080
@@ -59,11 +60,50 @@ jobs:
         fi
 
         python3 -u - << 'EOF'
-        import os, sys, json, yaml, requests, subprocess, time
+        import os, sys, json, yaml, requests, subprocess, time, socket
+        from datetime import datetime
 
+        TARGET_URL = "https://dashboard.katabump.com/auth/login"
+        MAX_CHROME_ATTEMPTS_PER_ACCOUNT = 3  # 每个账号最多用几个“已测通”的节点启动 Chrome
+
+        # 1. 解析账号列表（与 app.py 保持一致）
+        def load_accounts():
+            raw = os.environ.get("USERS_JSON", "").strip()
+            if raw:
+                try:
+                    return [
+                        {"email": u.get("username") or u.get("email") or "", "password": u.get("password") or ""}
+                        for u in json.loads(raw)
+                        if (u.get("username") or u.get("email"))
+                    ]
+                except Exception as e:
+                    print(f"❌ USERS_JSON 解析失败: {e}", flush=True)
+                    sys.exit(1)
+            email = os.environ.get("KATABUMP_EMAIL", "").strip()
+            pwd = os.environ.get("KATABUMP_PASSWORD", "").strip()
+            return [{"email": email, "password": pwd}] if email else []
+
+        accounts = load_accounts()
+        if not accounts:
+            print("❌ 未配置账号信息。", flush=True)
+            sys.exit(1)
+
+        # 2. 检查账号是否处于本地缓存冷却期（与 app.py 逻辑一致，免开代理直接跳过）
+        def is_in_cooldown(email):
+            try:
+                with open("renew_state.json", "r", encoding="utf-8") as f:
+                    state = json.load(f)
+                iso = state.get(email)
+                if not iso:
+                    return False
+                exp = datetime.strptime(str(iso)[:10], "%Y-%m-%d").date()
+                return (exp - datetime.now().date()).days > 2
+            except Exception:
+                return False
+
+        # 3. 从 Codeberg 拉取节点列表
         token = os.environ.get("CODEBERG_TOKEN", "").strip()
         url = os.environ.get("CODEBERG_FILE_URL", "").strip()
-
         proxies_list = []
         if token and url:
             print("📥 正在从 Codeberg 获取 hy.yaml 节点列表...", flush=True)
@@ -75,41 +115,47 @@ jobs:
                 )
                 r.raise_for_status()
                 data = yaml.safe_load(r.text) or {}
-                proxies_list = data.get("proxies", [])
+                proxies_list = [p for p in data.get("proxies", []) if p.get("server") and p.get("port")]
             except Exception as e:
                 print(f"❌ Codeberg 获取失败: {e}", flush=True)
                 sys.exit(1)
 
-        if not proxies_list:
-            print("⚠️ 未从 Codeberg 获取到节点，尝试直接运行 app.py...", flush=True)
-            os.environ["IS_PROXY"] = "false"
-            res = subprocess.run("xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py", shell=True)
-            sys.exit(res.returncode)
+        print(f"📋 共 {len(accounts)} 个账号，{len(proxies_list)} 个家宽节点", flush=True)
 
-        print(f"📋 共加载 {len(proxies_list)} 个家宽节点，依次通过 sing-box 实测运行...", flush=True)
+        def wait_port(port=8080, timeout=4.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        return True
+                except OSError:
+                    time.sleep(0.15)
+            return False
 
-        success = False
+        def stop_singbox(proc, log_f):
+            if proc:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+            if log_f:
+                log_f.close()
+            time.sleep(0.3)
 
-        for idx, p in enumerate(proxies_list, 1):
-            name = p.get("name", f"Node-{idx}")
+        def start_and_probe(p):
+            name = p.get("name", "Unknown")
             ptype = str(p.get("type", "http")).lower()
-            server = p.get("server")
-            port = p.get("port")
+            server = p["server"]
+            port = int(p["port"])
             user = str(p.get("username", "") or "")
             pwd = str(p.get("password", "") or "")
             tls = bool(p.get("tls", False))
 
-            if not server or not port:
-                continue
-
-            print(f"\n==================================================", flush=True)
-            print(f"🔍 [{idx}/{len(proxies_list)}] 准备节点: {name} ({server}:{port})", flush=True)
-
-            # 1. 生成单节点 config.json
             if ptype in ("socks", "socks5"):
-                outbound = {"type": "socks", "tag": "proxy", "server": server, "server_port": int(port), "version": "5"}
+                outbound = {"type": "socks", "tag": "proxy", "server": server, "server_port": port, "version": "5"}
             else:
-                outbound = {"type": "http", "tag": "proxy", "server": server, "server_port": int(port)}
+                outbound = {"type": "http", "tag": "proxy", "server": server, "server_port": port}
             if user: outbound["username"] = user
             if pwd: outbound["password"] = pwd
             if tls: outbound["tls"] = {"enabled": True}
@@ -123,60 +169,107 @@ jobs:
             with open("config.json", "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=2, ensure_ascii=False)
 
-            # 2. 启动 sing-box 并用 curl 测试隧道出口（避免 requests 指纹被误杀）
             log_f = open("singbox.log", "wb")
             proc = subprocess.Popen(["./sing-box", "run", "-c", "config.json"], stdout=log_f, stderr=subprocess.STDOUT)
-            time.sleep(2)
 
-            if proc.poll() is not None:
-                log_f.close()
-                print("❌ sing-box 启动失败，查看 singbox.log 异常，换下一个节点...", flush=True)
-                continue
+            if not wait_port(8080, 4.0) or proc.poll() is not None:
+                print(f"  ❌ [{name}] sing-box 启动失败，跳过", flush=True)
+                stop_singbox(proc, log_f)
+                return None, None
 
+            # 走 sing-box 本地隧道用 curl 实测目标站可达性（CF 返回 200/302/403 均算可达；超时/Reset/5xx 直接过滤）
             probe = subprocess.run(
-                ["curl", "-sS", "-m", "12", "-x", "http://127.0.0.1:8080", "https://ipv4.icanhazip.com"],
+                [
+                    "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+                    "--connect-timeout", "6", "-m", "12",
+                    "-x", "http://127.0.0.1:8080",
+                    TARGET_URL
+                ],
                 capture_output=True, text=True
             )
-            ip_out = probe.stdout.strip()
-            if probe.returncode != 0 or not ip_out:
-                err_msg = probe.stderr.strip() or f"exit={probe.returncode}"
-                print(f"❌ 隧道不可用 ({err_msg})，跳过此节点。", flush=True)
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
-                log_f.close()
-                time.sleep(0.5)
+            code_str = probe.stdout.strip()
+            try:
+                http_code = int(code_str)
+            except ValueError:
+                http_code = 0
+
+            if probe.returncode != 0 or http_code == 0 or http_code >= 500:
+                err = probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else f"HTTP {code_str}"
+                print(f"  ❌ [{name}] 无法连上目标站 ({err})，直接淘汰", flush=True)
+                stop_singbox(proc, log_f)
+                return None, None
+
+            print(f"  ✅ [{name}] 目标站连通正常 (HTTP {http_code})，准备启动 Chrome", flush=True)
+            return proc, log_f
+
+        def run_single_account(acc, use_proxy=True):
+            sub_env = os.environ.copy()
+            sub_env["USERS_JSON"] = json.dumps([{"username": acc["email"], "password": acc["password"]}])
+            sub_env["IS_PROXY"] = "true" if use_proxy else "false"
+            res = subprocess.run(
+                "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
+                shell=True,
+                env=sub_env
+            )
+            return res.returncode == 0
+
+        # 4. 逐个账号分配独立代理执行
+        proxy_cursor = 0
+        failed_accounts = []
+
+        for acc_idx, acc in enumerate(accounts, 1):
+            email = acc["email"]
+            print(f"\n==================================================", flush=True)
+            print(f"👤 开始处理账号 [{acc_idx}/{len(accounts)}]: {email}", flush=True)
+            print(f"==================================================", flush=True)
+
+            if is_in_cooldown(email):
+                print("⏳ 处于缓存冷却期，免代理直接执行快速跳过...", flush=True)
+                run_single_account(acc, use_proxy=False)
                 continue
 
-            print(f"✅ 隧道连通成功，出口 IP: {ip_out}，启动 app.py...", flush=True)
+            if not proxies_list:
+                print("⚠️ 无可用代理列表，尝试直连...", flush=True)
+                if not run_single_account(acc, use_proxy=False):
+                    failed_accounts.append(email)
+                continue
 
-            # 3. 执行 app.py
-            run_res = subprocess.run(
-                "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
-                shell=True
-            )
+            acc_ok = False
+            chrome_attempts = 0
+            nodes_checked = 0
 
-            # 4. 清理 sing-box 进程释放 8080 端口
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except Exception:
-                proc.kill()
-            log_f.close()
-            time.sleep(0.5)
+            # 从全局游标 proxy_cursor 接着往下找，保证多账号分用不同 IP
+            while nodes_checked < len(proxies_list) and chrome_attempts < MAX_CHROME_ATTEMPTS_PER_ACCOUNT:
+                p = proxies_list[proxy_cursor % len(proxies_list)]
+                proxy_cursor += 1
+                nodes_checked += 1
 
-            if run_res.returncode == 0:
-                print(f"\n🎉 节点 [{name}] 执行成功！结束任务。", flush=True)
-                success = True
-                break
-            else:
-                print(f"\n⚠️ 节点 [{name}] 运行失败（退出码 {run_res.returncode}），切换下一个家宽重试...", flush=True)
+                print(f"🔍 探测节点 ({nodes_checked}/{len(proxies_list)}): {p.get('name', 'Node')}", flush=True)
+                proc, log_f = start_and_probe(p)
+                if proc is None:
+                    continue
 
-        if not success:
-            print("\n❌ 所有节点均尝试完毕，未能完成续期。", flush=True)
+                chrome_attempts += 1
+                print(f"🚀 第 {chrome_attempts}/{MAX_CHROME_ATTEMPTS_PER_ACCOUNT} 次 Chrome 执行...", flush=True)
+                try:
+                    if run_single_account(acc, use_proxy=True):
+                        print(f"🎉 账号 {email} 处理完成！", flush=True)
+                        acc_ok = True
+                        break
+                    else:
+                        print(f"⚠️ 账号 {email} 在节点 [{p.get('name')}] 上失败，换下一个节点重试...", flush=True)
+                finally:
+                    stop_singbox(proc, log_f)
+
+            if not acc_ok:
+                print(f"❌ 账号 {email} 所有尝试均失败。", flush=True)
+                failed_accounts.append(email)
+
+        if failed_accounts:
+            print(f"\n❌ 以下账号续期失败: {', '.join(failed_accounts)}", flush=True)
             sys.exit(1)
+
+        print("\n✅ 全部账号处理完毕！", flush=True)
         EOF
         
     # [根因] 把本次 run 更新后的 renew_state.json 存回（run_id 唯一键，供下次 restore）。
