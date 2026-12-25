@@ -45,10 +45,9 @@ jobs:
         TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         PROXY_SERVER: http://127.0.0.1:8080
         IS_PROXY: "true"
-        # 屏蔽仓库自带的 pool.json，防止 app.py 内部私自重启并覆盖 sing-box 配置
         POOL_FILE: /tmp/no_pool.json
       run: |
-        python3 -m pip install -q pyyaml requests pysocks
+        python3 -m pip install -q pyyaml requests
 
         if [ ! -f "./sing-box" ]; then
           SINGBOX_VER="1.13.16"
@@ -64,7 +63,6 @@ jobs:
 
         token = os.environ.get("CODEBERG_TOKEN", "").strip()
         url = os.environ.get("CODEBERG_FILE_URL", "").strip()
-        TARGET_URL = "https://dashboard.katabump.com/auth/login"
 
         proxies_list = []
         if token and url:
@@ -73,7 +71,7 @@ jobs:
                 r = requests.get(
                     url,
                     headers={"Authorization": f"token {token}", "Accept": "application/json, text/plain, */*"},
-                    timeout=(5, 10)
+                    timeout=15
                 )
                 r.raise_for_status()
                 data = yaml.safe_load(r.text) or {}
@@ -88,7 +86,7 @@ jobs:
             res = subprocess.run("xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py", shell=True)
             sys.exit(res.returncode)
 
-        print(f"📋 共加载 {len(proxies_list)} 个家宽节点，找到可用节点将立即开跑...", flush=True)
+        print(f"📋 共加载 {len(proxies_list)} 个家宽节点，依次通过 sing-box 实测运行...", flush=True)
 
         success = False
 
@@ -104,31 +102,10 @@ jobs:
             if not server or not port:
                 continue
 
-            req_scheme = "socks5h" if ptype in ("socks", "socks5") else ("https" if tls else "http")
-            auth = f"{user}:{pwd}@" if (user or pwd) else ""
-            test_proxy_url = f"{req_scheme}://{auth}{server}:{port}"
-
             print(f"\n==================================================", flush=True)
-            print(f"🔍 [{idx}/{len(proxies_list)}] 测试节点: {name} ({server}:{port})", flush=True)
+            print(f"🔍 [{idx}/{len(proxies_list)}] 准备节点: {name} ({server}:{port})", flush=True)
 
-            # 1. 快速连通性验证（连目标站；CF 返回 403 也代表隧道已通，仅超时/5xx 淘汰）
-            try:
-                t_resp = requests.get(
-                    TARGET_URL,
-                    proxies={"http": test_proxy_url, "https": test_proxy_url},
-                    timeout=(4, 6),
-                    allow_redirects=False,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-                )
-                if t_resp.status_code >= 500:
-                    print(f"❌ 目标响应异常 ({t_resp.status_code})，跳过此节点。", flush=True)
-                    continue
-                print(f"✅ 目标站可达 (HTTP {t_resp.status_code})！启动本地 sing-box...", flush=True)
-            except Exception as e:
-                print(f"❌ 节点连接失败/超时 ({type(e).__name__})，跳过此节点。", flush=True)
-                continue
-
-            # 2. 生成单节点 config.json
+            # 1. 生成单节点 config.json
             if ptype in ("socks", "socks5"):
                 outbound = {"type": "socks", "tag": "proxy", "server": server, "server_port": int(port), "version": "5"}
             else:
@@ -146,17 +123,36 @@ jobs:
             with open("config.json", "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=2, ensure_ascii=False)
 
-            # 3. 启动 sing-box 并立刻执行 app.py
-            log_f = open("singbox.log", "ab")
+            # 2. 启动 sing-box 并用 curl 测试隧道出口（避免 requests 指纹被误杀）
+            log_f = open("singbox.log", "wb")
             proc = subprocess.Popen(["./sing-box", "run", "-c", "config.json"], stdout=log_f, stderr=subprocess.STDOUT)
             time.sleep(2)
 
             if proc.poll() is not None:
                 log_f.close()
-                print("❌ sing-box 启动失败，换下一个节点...", flush=True)
+                print("❌ sing-box 启动失败，查看 singbox.log 异常，换下一个节点...", flush=True)
                 continue
 
-            print("🚀 调用 app.py 执行续期...", flush=True)
+            probe = subprocess.run(
+                ["curl", "-sS", "-m", "12", "-x", "http://127.0.0.1:8080", "https://ipv4.icanhazip.com"],
+                capture_output=True, text=True
+            )
+            ip_out = probe.stdout.strip()
+            if probe.returncode != 0 or not ip_out:
+                err_msg = probe.stderr.strip() or f"exit={probe.returncode}"
+                print(f"❌ 隧道不可用 ({err_msg})，跳过此节点。", flush=True)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                log_f.close()
+                time.sleep(0.5)
+                continue
+
+            print(f"✅ 隧道连通成功，出口 IP: {ip_out}，启动 app.py...", flush=True)
+
+            # 3. 执行 app.py
             run_res = subprocess.run(
                 "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
                 shell=True
