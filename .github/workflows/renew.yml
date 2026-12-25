@@ -35,7 +35,7 @@ jobs:
         pip install seleniumbase requests
         seleniumbase install chromedriver
 
-    - name: 🚀 运行续期任务（分步诊断 + 单账号独立轮询）
+    - name: 🚀 运行续期任务（Lunes 同款 requests 测活 + 单账号分流）
       env:
         CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
         CODEBERG_FILE_URL: ${{ secrets.CODEBERG_FILE_URL }}
@@ -48,11 +48,10 @@ jobs:
         IS_PROXY: "true"
         POOL_FILE: /tmp/no_pool.json
       run: |
-        python3 -m pip install -q pyyaml requests
+        python3 -m pip install -q pyyaml requests pysocks
 
         if [ ! -f "./sing-box" ]; then
           SINGBOX_VER="1.13.16"
-          echo "Downloading sing-box v${SINGBOX_VER}..."
           wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
           tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
           mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
@@ -60,24 +59,21 @@ jobs:
         fi
 
         python3 -u - << 'EOF'
-        import os, sys, json, yaml, requests, subprocess, time, socket
+        import os, sys, json, yaml, requests, subprocess, time
+        from urllib.parse import quote
         from datetime import datetime
 
-        TARGET_URL = "https://dashboard.katabump.com/auth/login"
-        MAX_CHROME_ATTEMPTS_PER_ACCOUNT = 8
+        KATABUMP_URL = "https://dashboard.katabump.com/auth/login"
+        ALIVE_CHECK_URL = "https://betadash.lunes.host/login?next=/"
 
         def load_accounts():
             raw = os.environ.get("USERS_JSON", "").strip()
             if raw:
-                try:
-                    return [
-                        {"email": u.get("username") or u.get("email") or "", "password": u.get("password") or ""}
-                        for u in json.loads(raw)
-                        if (u.get("username") or u.get("email"))
-                    ]
-                except Exception as e:
-                    print(f"❌ USERS_JSON 解析失败: {e}", flush=True)
-                    sys.exit(1)
+                return [
+                    {"email": u.get("username") or u.get("email") or "", "password": u.get("password") or ""}
+                    for u in json.loads(raw)
+                    if (u.get("username") or u.get("email"))
+                ]
             email = os.environ.get("KATABUMP_EMAIL", "").strip()
             pwd = os.environ.get("KATABUMP_PASSWORD", "").strip()
             return [{"email": email, "password": pwd}] if email else []
@@ -104,54 +100,54 @@ jobs:
         proxies_list = []
         if token and url:
             print("📥 正在从 Codeberg 获取 hy.yaml 节点列表...", flush=True)
-            try:
-                r = requests.get(
-                    url,
-                    headers={"Authorization": f"token {token}", "Accept": "application/json, text/plain, */*"},
-                    timeout=15
-                )
-                r.raise_for_status()
-                data = yaml.safe_load(r.text) or {}
-                proxies_list = [p for p in data.get("proxies", []) if p.get("server") and p.get("port")]
-            except Exception as e:
-                print(f"❌ Codeberg 获取失败: {e}", flush=True)
-                sys.exit(1)
+            r = requests.get(url, headers={"Authorization": f"token {token}"}, timeout=15)
+            r.raise_for_status()
+            data = yaml.safe_load(r.text) or {}
+            proxies_list = [p for p in data.get("proxies", []) if p.get("server") and p.get("port")]
 
         print(f"📋 共 {len(accounts)} 个账号，{len(proxies_list)} 个家宽节点", flush=True)
 
-        def wait_port(port=8080, timeout=4.0):
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
-                        return True
-                except OSError:
-                    time.sleep(0.15)
-            return False
+        def build_test_url(p):
+            ptype = str(p.get("type", "http")).lower()
+            server = p["server"]
+            port = int(p["port"])
+            user = str(p.get("username", "") or "")
+            pwd = str(p.get("password", "") or "")
+            tls = bool(p.get("tls", False))
+            scheme = "socks5h" if ptype in ("socks", "socks5") else ("https" if tls else "http")
+            auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@" if (user or pwd) else ""
+            return f"{scheme}://{auth}{server}:{port}"
 
-        def stop_singbox(proc=None, log_f=None):
-            if proc:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    proc.kill()
-            subprocess.run(["pkill", "-9", "-f", "./sing-box"], capture_output=True)
-            if log_f:
-                log_f.close()
-            time.sleep(0.3)
+        def probe_node_like_lunes(p):
+            """完全复用 Lunes 验证有效的 requests.get(..., timeout=10) 测活"""
+            name = p.get("name", "Node")
+            proxy_url = build_test_url(p)
+            proxies_dict = {"http": proxy_url, "https": proxy_url}
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-        def dump_singbox_tail(limit=5):
+            # 1. 先直测 katabump
             try:
-                with open("singbox.log", "r", encoding="utf-8", errors="ignore") as f:
-                    lines = [ln for ln in f.read().splitlines() if ln.strip()][-limit:]
-                for ln in lines:
-                    print(f"    [sing-box] {ln}", flush=True)
-            except Exception:
-                pass
+                resp = requests.get(KATABUMP_URL, proxies=proxies_dict, timeout=10, headers=headers)
+                if resp.status_code == 200:
+                    print(f"  ✅ [{name}] Katabump 直测握手成功 (HTTP 200)", flush=True)
+                    return "direct_ok"
+                print(f"  ⚠️ [{name}] Katabump 返回 {resp.status_code}，用 Lunes 基准页复核节点真伪...", flush=True)
+            except Exception as e:
+                print(f"  ⚠️ [{name}] Katabump 超时/拦截 ({type(e).__name__})，用 Lunes 基准页复核节点真伪...", flush=True)
 
-        def start_and_probe(p, allow_statuses=(200,)):
-            name = p.get("name", "Unknown")
+            # 2. 如果 katabump 对 requests 拦截/超时，复用 Lunes 基准页过滤真死节点（如 #1/#2/#4/#5）
+            try:
+                resp2 = requests.get(ALIVE_CHECK_URL, proxies=proxies_dict, timeout=10, headers=headers)
+                if resp2.status_code == 200:
+                    print(f"  ✅ [{name}] 节点真实可用 (基准页 HTTP 200)，交给 Chrome 测试！", flush=True)
+                    return "alive_ok"
+                print(f"  ❌ [{name}] 基准页状态异常 ({resp2.status_code})，确认为不可用节点，跳过", flush=True)
+                return None
+            except Exception:
+                print(f"  ❌ [{name}] 基准页连接超时，确认为死节点，跳过", flush=True)
+                return None
+
+        def run_with_singbox(p, acc):
             ptype = str(p.get("type", "http")).lower()
             server = p["server"]
             port = int(p["port"])
@@ -168,173 +164,97 @@ jobs:
             if tls: outbound["tls"] = {"enabled": True}
 
             config = {
-                "log": {"level": "info", "timestamp": True},
+                "log": {"level": "warn"},
                 "inbounds": [{"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": 8080}],
                 "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
                 "route": {"final": "proxy"}
             }
             with open("config.json", "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2, ensure_ascii=False)
+                json.dump(config, f)
 
-            stop_singbox()
+            subprocess.run(["pkill", "-9", "-f", "./sing-box"], capture_output=True)
             log_f = open("singbox.log", "wb")
             proc = subprocess.Popen(["./sing-box", "run", "-c", "config.json"], stdout=log_f, stderr=subprocess.STDOUT)
+            time.sleep(2)
 
-            if not wait_port(8080, 4.0) or proc.poll() is not None:
-                print(f"  ❌ [{name}] sing-box 启动失败", flush=True)
-                dump_singbox_tail()
-                stop_singbox(proc, log_f)
-                return None, None, "dead"
-
-            # 第一步：测节点本身是否通外网（icanhazip）
-            ip_probe = subprocess.run(
-                ["curl", "-sS", "--connect-timeout", "6", "-m", "8", "-x", "http://127.0.0.1:8080", "https://ipv4.icanhazip.com"],
-                capture_output=True, text=True
-            )
-            ip_out = ip_probe.stdout.strip()
-            if ip_probe.returncode != 0 or not ip_out:
-                err = ip_probe.stderr.strip().splitlines()[-1] if ip_probe.stderr.strip() else f"code={ip_probe.returncode}"
-                print(f"  ❌ [{name}] 节点自身不可用 ({err})", flush=True)
-                dump_singbox_tail()
-                stop_singbox(proc, log_f)
-                return None, None, "dead"
-
-            # 第二步：测通过该节点能否连 katabump
-            kb_probe = subprocess.run(
-                [
-                    "curl", "-sS", "-L", "-o", "/dev/null", "-w", "%{http_code}",
-                    "--connect-timeout", "12", "-m", "18",
-                    "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "-x", "http://127.0.0.1:8080",
-                    TARGET_URL
-                ],
-                capture_output=True, text=True
-            )
-            code_str = kb_probe.stdout.strip()
             try:
-                http_code = int(code_str)
-            except ValueError:
-                http_code = 0
-
-            if kb_probe.returncode != 0 or http_code == 0 or http_code >= 500:
-                err = kb_probe.stderr.strip().splitlines()[-1] if kb_probe.stderr.strip() else f"HTTP {code_str}"
-                print(f"  ⚠️ [{name}] 外网通 (IP: {ip_out})，但连 katabump 失败 ({err})", flush=True)
-                dump_singbox_tail()
-                if "alive_only" in allow_statuses:
-                    return proc, log_f, "alive_only"
-                stop_singbox(proc, log_f)
-                return None, None, "alive_only"
-
-            if http_code not in allow_statuses:
-                print(f"  ⚠️ [{name}] 外网通 (IP: {ip_out})，katabump 返回 HTTP {http_code}，暂存备用", flush=True)
-                stop_singbox(proc, log_f)
-                return None, None, f"http_{http_code}"
-
-            print(f"  ✅ [{name}] 探测通过 (IP: {ip_out}, katabump HTTP {http_code})，启动 Chrome！", flush=True)
-            return proc, log_f, "ok"
-
-        def run_single_account(acc, use_proxy=True):
-            sub_env = os.environ.copy()
-            sub_env["USERS_JSON"] = json.dumps([{"username": acc["email"], "password": acc["password"]}])
-            sub_env["IS_PROXY"] = "true" if use_proxy else "false"
-            res = subprocess.run(
-                "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
-                shell=True,
-                env=sub_env
-            )
-            return res.returncode == 0
+                sub_env = os.environ.copy()
+                sub_env["USERS_JSON"] = json.dumps([{"username": acc["email"], "password": acc["password"]}])
+                sub_env["IS_PROXY"] = "true"
+                res = subprocess.run(
+                    "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
+                    shell=True, env=sub_env
+                )
+                return res.returncode == 0
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                subprocess.run(["pkill", "-9", "-f", "./sing-box"], capture_output=True)
+                log_f.close()
+                time.sleep(0.5)
 
         proxy_cursor = 0
-        known_good_nodes = []
         dead_indices = set()
+        good_indices = []
         failed_accounts = []
 
         for acc_idx, acc in enumerate(accounts, 1):
             email = acc["email"]
             print(f"\n==================================================", flush=True)
-            print(f"👤 开始处理账号 [{acc_idx}/{len(accounts)}]: {email}", flush=True)
+            print(f"👤 处理账号 [{acc_idx}/{len(accounts)}]: {email}", flush=True)
             print(f"==================================================", flush=True)
 
             if is_in_cooldown(email):
-                print("⏳ 处于缓存冷却期，免代理直接执行快速跳过...", flush=True)
-                run_single_account(acc, use_proxy=False)
-                continue
-
-            if not proxies_list:
-                if not run_single_account(acc, use_proxy=False):
-                    failed_accounts.append(email)
+                print("⏳ 冷却期中，直接跳过...", flush=True)
+                sub_env = os.environ.copy()
+                sub_env["USERS_JSON"] = json.dumps([{"username": email, "password": acc["password"]}])
+                sub_env["IS_PROXY"] = "false"
+                subprocess.run("xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py", shell=True, env=sub_env)
                 continue
 
             acc_ok = False
-            chrome_attempts = 0
-            challenge_candidates = []
-            alive_only_candidates = []
-
-            # 第一轮：优先找 icanhazip + katabump HTTP 200 全通节点
             checked = 0
-            while checked < len(proxies_list) and chrome_attempts < MAX_CHROME_ATTEMPTS_PER_ACCOUNT:
+            chrome_tries = 0
+
+            while checked < len(proxies_list) and chrome_tries < 8:
                 idx = proxy_cursor % len(proxies_list)
                 proxy_cursor += 1
                 checked += 1
-
                 if idx in dead_indices:
                     continue
 
                 p = proxies_list[idx]
                 print(f"🔍 [{checked}/{len(proxies_list)}] 探测节点 #{idx+1}: {p.get('name', 'Node')}", flush=True)
-                proc, log_f, status = start_and_probe(p, allow_statuses=(200,))
-                if proc is None:
-                    if status == "dead":
-                        dead_indices.add(idx)
-                    elif status in ("http_302", "http_403"):
-                        challenge_candidates.append(idx)
-                    elif status == "alive_only":
-                        alive_only_candidates.append(idx)
+                probe_res = probe_node_like_lunes(p)
+                if not probe_res:
+                    dead_indices.add(idx)
                     continue
 
-                chrome_attempts += 1
-                print(f"🚀 第 {chrome_attempts}/{MAX_CHROME_ATTEMPTS_PER_ACCOUNT} 次 Chrome 执行...", flush=True)
-                try:
-                    if run_single_account(acc, use_proxy=True):
-                        print(f"🎉 账号 {email} 在节点 [{p.get('name')}] 上处理成功！", flush=True)
-                        if idx not in known_good_nodes:
-                            known_good_nodes.append(idx)
+                chrome_tries += 1
+                print(f"🚀 第 {chrome_tries} 次启动 Chrome 执行 app.py...", flush=True)
+                if run_with_singbox(p, acc):
+                    print(f"🎉 账号 {email} 在节点 [{p.get('name')}] 上成功！", flush=True)
+                    if idx not in good_indices:
+                        good_indices.append(idx)
+                    acc_ok = True
+                    break
+                else:
+                    print(f"⚠️ 节点 [{p.get('name')}] 运行失败，换下一个节点...", flush=True)
+
+            # 若前面有跑通的黄金节点，最后保底复用一次
+            if not acc_ok and good_indices:
+                for idx in good_indices:
+                    p = proxies_list[idx]
+                    print(f"♻️ 保底复用已验证成功的节点 #{idx+1}: {p.get('name')}", flush=True)
+                    if run_with_singbox(p, acc):
+                        print(f"🎉 账号 {email} 在保底节点上成功！", flush=True)
                         acc_ok = True
                         break
-                    else:
-                        print(f"⚠️ 节点 [{p.get('name')}] 运行失败，换下一个节点...", flush=True)
-                        dump_singbox_tail(10)
-                finally:
-                    stop_singbox(proc, log_f)
-
-            # 第二轮保底：依次尝试前面成功过的黄金节点 -> 403/302节点 -> 仅icanhazip通的节点(最多1个)
-            if not acc_ok:
-                fallback_queue = (
-                    [(i, (200, 302, 403)) for i in known_good_nodes]
-                    + [(i, (200, 302, 403)) for i in challenge_candidates if i not in known_good_nodes]
-                    + [(i, (200, 302, 403, "alive_only")) for i in alive_only_candidates[:1]]
-                )
-                for idx, statuses in fallback_queue:
-                    if chrome_attempts >= MAX_CHROME_ATTEMPTS_PER_ACCOUNT:
-                        break
-                    p = proxies_list[idx]
-                    print(f"♻️ 保底尝试节点 #{idx+1}: {p.get('name', 'Node')}", flush=True)
-                    proc, log_f, _ = start_and_probe(p, allow_statuses=statuses)
-                    if proc is None:
-                        continue
-                    chrome_attempts += 1
-                    try:
-                        if run_single_account(acc, use_proxy=True):
-                            print(f"🎉 账号 {email} 在保底节点 [{p.get('name')}] 上处理成功！", flush=True)
-                            acc_ok = True
-                            break
-                        else:
-                            dump_singbox_tail(10)
-                    finally:
-                        stop_singbox(proc, log_f)
 
             if not acc_ok:
-                print(f"❌ 账号 {email} 所有可用尝试均失败。", flush=True)
                 failed_accounts.append(email)
 
         if failed_accounts:
