@@ -151,6 +151,7 @@ jobs:
             user = str(p.get("username", "") or "")
             pwd = str(p.get("password", "") or "")
             tls = bool(p.get("tls", False))
+            insecure = bool(p.get("skip-cert-verify", True))
 
             if ptype in ("socks", "socks5"):
                 outbound = {"type": "socks", "tag": "proxy", "server": server, "server_port": port, "version": "5"}
@@ -158,7 +159,7 @@ jobs:
                 outbound = {"type": "http", "tag": "proxy", "server": server, "server_port": port}
             if user: outbound["username"] = user
             if pwd: outbound["password"] = pwd
-            if tls: outbound["tls"] = {"enabled": True}
+            if tls: outbound["tls"] = {"enabled": True, "insecure": insecure}
 
             config = {
                 "log": {"level": "info", "timestamp": True},
@@ -177,29 +178,45 @@ jobs:
                 stop_singbox(proc, log_f)
                 return None, None
 
-            # 走 sing-box 本地隧道用 curl 实测目标站可达性（CF 返回 200/302/403 均算可达；超时/Reset/5xx 直接过滤）
-            probe = subprocess.run(
+            # 第一步：先用 8s 测代理隧道本身是否能通外网（区分代理挂了还是目标站问题）
+            ip_probe = subprocess.run(
+                ["curl", "-sS", "-m", "8", "-x", "http://127.0.0.1:8080", "https://ipv4.icanhazip.com"],
+                capture_output=True, text=True
+            )
+            ip_out = ip_probe.stdout.strip()
+            if ip_probe.returncode != 0 or not ip_out:
+                err = ip_probe.stderr.strip().splitlines()[-1] if ip_probe.stderr.strip() else f"exit={ip_probe.returncode}"
+                print(f"  ❌ [{name}] 代理本身不通 ({err})，查看 singbox.log 最后几行:", flush=True)
+                stop_singbox(proc, log_f)
+                try:
+                    with open("singbox.log", "r", encoding="utf-8", errors="ignore") as lf:
+                        for line in lf.read().splitlines()[-5:]:
+                            print(f"     {line}", flush=True)
+                except Exception:
+                    pass
+                return None, None
+
+            # 第二步：再用 20s 实测目标站可达性（加 --http1.1 避免部分代理 ALPN 卡死）
+            kb_probe = subprocess.run(
                 [
-                    "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
-                    "--connect-timeout", "6", "-m", "12",
-                    "-x", "http://127.0.0.1:8080",
-                    TARGET_URL
+                    "curl", "-sS", "--http1.1", "-o", "/dev/null", "-w", "%{http_code}",
+                    "-m", "20", "-x", "http://127.0.0.1:8080", TARGET_URL
                 ],
                 capture_output=True, text=True
             )
-            code_str = probe.stdout.strip()
+            code_str = kb_probe.stdout.strip()
             try:
                 http_code = int(code_str)
             except ValueError:
                 http_code = 0
 
-            if probe.returncode != 0 or http_code == 0 or http_code >= 500:
-                err = probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else f"HTTP {code_str}"
-                print(f"  ❌ [{name}] 无法连上目标站 ({err})，直接淘汰", flush=True)
+            if kb_probe.returncode != 0 or http_code == 0 or http_code >= 500:
+                err = kb_probe.stderr.strip().splitlines()[-1] if kb_probe.stderr.strip() else f"HTTP {code_str}"
+                print(f"  ❌ [{name}] 出口IP {ip_out} 可用，但连不上 katabump ({err})，跳过", flush=True)
                 stop_singbox(proc, log_f)
                 return None, None
 
-            print(f"  ✅ [{name}] 目标站连通正常 (HTTP {http_code})，准备启动 Chrome", flush=True)
+            print(f"  ✅ [{name}] 隧道及目标站均可用 (IP: {ip_out}, HTTP {http_code})，准备启动 Chrome", flush=True)
             return proc, log_f
 
         def run_single_account(acc, use_proxy=True):
