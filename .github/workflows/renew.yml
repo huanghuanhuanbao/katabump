@@ -35,7 +35,7 @@ jobs:
         pip install seleniumbase requests
         seleniumbase install chromedriver
 
-    - name: 🚀 运行续期任务（Lunes 同款 requests 测活 + 单账号分流）
+    - name: 🚀 运行续期任务（sing-box 多协议转换 + 单账号分流）
       env:
         CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
         CODEBERG_FILE_URL: ${{ secrets.CODEBERG_FILE_URL }}
@@ -48,10 +48,11 @@ jobs:
         IS_PROXY: "true"
         POOL_FILE: /tmp/no_pool.json
       run: |
-        python3 -m pip install -q pyyaml requests pysocks
+        python3 -m pip install -q pyyaml requests
 
         if [ ! -f "./sing-box" ]; then
           SINGBOX_VER="1.13.16"
+          echo "Downloading sing-box v${SINGBOX_VER}..."
           wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
           tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
           mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
@@ -59,12 +60,12 @@ jobs:
         fi
 
         python3 -u - << 'EOF'
-        import os, sys, json, yaml, requests, subprocess, time
-        from urllib.parse import quote
+        import os, sys, json, yaml, requests, subprocess, time, socket
         from datetime import datetime
 
         KATABUMP_URL = "https://dashboard.katabump.com/auth/login"
-        ALIVE_CHECK_URL = "https://betadash.lunes.host/login?next=/"
+        LOCAL_PROXY = {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"}
+        MAX_CHROME_TRIES = 8
 
         def load_accounts():
             raw = os.environ.get("USERS_JSON", "").strip()
@@ -95,6 +96,157 @@ jobs:
             except Exception:
                 return False
 
+        def clash_to_singbox_outbound(p):
+            """将 Clash YAML 节点转为 sing-box 1.13 outbound 配置"""
+            ptype = str(p.get("type", "")).lower()
+            server = str(p.get("server", ""))
+            raw_port = p.get("port") or str(p.get("ports", "")).split("-")[0].split(",")[0]
+            port = int(raw_port)
+
+            def build_tls(force=False):
+                has_tls = force or bool(p.get("tls")) or bool(p.get("sni")) or bool(p.get("servername"))
+                if not has_tls:
+                    return None
+                tls = {"enabled": True}
+                sni = p.get("sni") or p.get("servername")
+                if sni:
+                    tls["server_name"] = str(sni)
+                if p.get("skip-cert-verify"):
+                    tls["insecure"] = True
+                alpn = p.get("alpn")
+                if alpn:
+                    tls["alpn"] = alpn if isinstance(alpn, list) else [str(alpn)]
+                fp = p.get("client-fingerprint")
+                if fp:
+                    tls["utls"] = {"enabled": True, "fingerprint": str(fp)}
+                return tls
+
+            if ptype in ("hy2", "hysteria2"):
+                ob = {
+                    "type": "hysteria2",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "password": str(p.get("password", "")),
+                    "tls": build_tls(force=True),
+                }
+                if p.get("obfs"):
+                    ob["obfs"] = {
+                        "type": str(p["obfs"]),
+                        "password": str(p.get("obfs-password", "")),
+                    }
+                return ob
+
+            if ptype in ("http", "https"):
+                ob = {"type": "http", "tag": "proxy", "server": server, "server_port": port}
+                if p.get("username"): ob["username"] = str(p["username"])
+                if p.get("password"): ob["password"] = str(p["password"])
+                tls = build_tls(force=(ptype == "https"))
+                if tls: ob["tls"] = tls
+                return ob
+
+            if ptype in ("socks", "socks5"):
+                ob = {"type": "socks", "tag": "proxy", "server": server, "server_port": port, "version": "5"}
+                if p.get("username"): ob["username"] = str(p["username"])
+                if p.get("password"): ob["password"] = str(p["password"])
+                return ob
+
+            if ptype == "trojan":
+                ob = {
+                    "type": "trojan",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "password": str(p.get("password", "")),
+                    "tls": build_tls(force=True),
+                }
+                if p.get("network") == "ws":
+                    ws = p.get("ws-opts") or {}
+                    ob["transport"] = {"type": "ws", "path": ws.get("path", "/")}
+                    if ws.get("headers"): ob["transport"]["headers"] = ws["headers"]
+                return ob
+
+            if ptype == "tuic":
+                ob = {
+                    "type": "tuic",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "uuid": str(p.get("uuid", "")),
+                    "password": str(p.get("password", "")),
+                    "congestion_control": str(p.get("congestion-controller", "bbr")),
+                    "tls": build_tls(force=True),
+                }
+                return ob
+
+            if ptype == "vless":
+                ob = {
+                    "type": "vless",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "uuid": str(p.get("uuid", "")),
+                }
+                if p.get("flow"): ob["flow"] = str(p["flow"])
+                tls = build_tls(force=bool(p.get("reality-opts")))
+                if tls:
+                    ropts = p.get("reality-opts")
+                    if ropts:
+                        tls["reality"] = {
+                            "enabled": True,
+                            "public_key": str(ropts.get("public-key", "")),
+                            "short_id": str(ropts.get("short-id", "")),
+                        }
+                    ob["tls"] = tls
+                if p.get("network") == "ws":
+                    ws = p.get("ws-opts") or {}
+                    ob["transport"] = {"type": "ws", "path": ws.get("path", "/")}
+                    if ws.get("headers"): ob["transport"]["headers"] = ws["headers"]
+                elif p.get("network") == "grpc":
+                    grpc = p.get("grpc-opts") or {}
+                    ob["transport"] = {"type": "grpc", "service_name": grpc.get("grpc-service-name", "")}
+                return ob
+
+            if ptype == "vmess":
+                ob = {
+                    "type": "vmess",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "uuid": str(p.get("uuid", "")),
+                    "security": str(p.get("cipher", "auto")),
+                    "alter_id": int(p.get("alterId", 0)),
+                }
+                tls = build_tls(force=False)
+                if tls: ob["tls"] = tls
+                if p.get("network") == "ws":
+                    ws = p.get("ws-opts") or {}
+                    ob["transport"] = {"type": "ws", "path": ws.get("path", "/")}
+                    if ws.get("headers"): ob["transport"]["headers"] = ws["headers"]
+                return ob
+
+            if ptype == "anytls":
+                return {
+                    "type": "anytls",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "password": str(p.get("password", "")),
+                    "tls": build_tls(force=True),
+                }
+
+            if ptype in ("ss", "shadowsocks"):
+                return {
+                    "type": "shadowsocks",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": port,
+                    "method": str(p.get("cipher", "")),
+                    "password": str(p.get("password", "")),
+                }
+
+            return None
+
         token = os.environ.get("CODEBERG_TOKEN", "").strip()
         url = os.environ.get("CODEBERG_FILE_URL", "").strip()
         proxies_list = []
@@ -103,98 +255,101 @@ jobs:
             r = requests.get(url, headers={"Authorization": f"token {token}"}, timeout=15)
             r.raise_for_status()
             data = yaml.safe_load(r.text) or {}
-            proxies_list = [p for p in data.get("proxies", []) if p.get("server") and p.get("port")]
+            proxies_list = [p for p in data.get("proxies", []) if p.get("server") and (p.get("port") or p.get("ports"))]
 
-        print(f"📋 共 {len(accounts)} 个账号，{len(proxies_list)} 个家宽节点", flush=True)
+        print(f"📋 共 {len(accounts)} 个账号，{len(proxies_list)} 个节点", flush=True)
 
-        def build_test_url(p):
-            ptype = str(p.get("type", "http")).lower()
-            server = p["server"]
-            port = int(p["port"])
-            user = str(p.get("username", "") or "")
-            pwd = str(p.get("password", "") or "")
-            tls = bool(p.get("tls", False))
-            scheme = "socks5h" if ptype in ("socks", "socks5") else ("https" if tls else "http")
-            auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@" if (user or pwd) else ""
-            return f"{scheme}://{auth}{server}:{port}"
+        def wait_port(port=8080, timeout=4.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                        return True
+                except OSError:
+                    time.sleep(0.15)
+            return False
 
-        def probe_node_like_lunes(p):
-            """完全复用 Lunes 验证有效的 requests.get(..., timeout=10) 测活"""
-            name = p.get("name", "Node")
-            proxy_url = build_test_url(p)
-            proxies_dict = {"http": proxy_url, "https": proxy_url}
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        def stop_singbox(proc=None, log_f=None):
+            if proc:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+            subprocess.run(["pkill", "-9", "-x", "sing-box"], capture_output=True)
+            if log_f:
+                log_f.close()
+            time.sleep(0.3)
 
-            # 1. 先直测 katabump
+        def dump_singbox_tail(limit=5):
             try:
-                resp = requests.get(KATABUMP_URL, proxies=proxies_dict, timeout=10, headers=headers)
-                if resp.status_code == 200:
-                    print(f"  ✅ [{name}] Katabump 直测握手成功 (HTTP 200)", flush=True)
-                    return "direct_ok"
-                print(f"  ⚠️ [{name}] Katabump 返回 {resp.status_code}，用 Lunes 基准页复核节点真伪...", flush=True)
-            except Exception as e:
-                print(f"  ⚠️ [{name}] Katabump 超时/拦截 ({type(e).__name__})，用 Lunes 基准页复核节点真伪...", flush=True)
-
-            # 2. 如果 katabump 对 requests 拦截/超时，复用 Lunes 基准页过滤真死节点（如 #1/#2/#4/#5）
-            try:
-                resp2 = requests.get(ALIVE_CHECK_URL, proxies=proxies_dict, timeout=10, headers=headers)
-                if resp2.status_code == 200:
-                    print(f"  ✅ [{name}] 节点真实可用 (基准页 HTTP 200)，交给 Chrome 测试！", flush=True)
-                    return "alive_ok"
-                print(f"  ❌ [{name}] 基准页状态异常 ({resp2.status_code})，确认为不可用节点，跳过", flush=True)
-                return None
+                with open("singbox.log", "r", encoding="utf-8", errors="ignore") as f:
+                    lines = [ln for ln in f.read().splitlines() if ln.strip()][-limit:]
+                for ln in lines:
+                    print(f"    [sing-box] {ln}", flush=True)
             except Exception:
-                print(f"  ❌ [{name}] 基准页连接超时，确认为死节点，跳过", flush=True)
-                return None
+                pass
 
-        def run_with_singbox(p, acc):
-            ptype = str(p.get("type", "http")).lower()
-            server = p["server"]
-            port = int(p["port"])
-            user = str(p.get("username", "") or "")
-            pwd = str(p.get("password", "") or "")
-            tls = bool(p.get("tls", False))
-
-            if ptype in ("socks", "socks5"):
-                outbound = {"type": "socks", "tag": "proxy", "server": server, "server_port": port, "version": "5"}
-            else:
-                outbound = {"type": "http", "tag": "proxy", "server": server, "server_port": port}
-            if user: outbound["username"] = user
-            if pwd: outbound["password"] = pwd
-            if tls: outbound["tls"] = {"enabled": True}
+        def start_singbox_and_probe(p, allow_challenge=False):
+            name = p.get("name", "Node")
+            outbound = clash_to_singbox_outbound(p)
+            if not outbound:
+                print(f"  ⚠️ [{name}] 不支持的协议类型: {p.get('type')}，跳过", flush=True)
+                return None, None, "unsupported"
 
             config = {
-                "log": {"level": "warn"},
+                "log": {"level": "warn", "timestamp": True},
                 "inbounds": [{"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": 8080}],
                 "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
                 "route": {"final": "proxy"}
             }
             with open("config.json", "w", encoding="utf-8") as f:
-                json.dump(config, f)
+                json.dump(config, f, indent=2, ensure_ascii=False)
 
-            subprocess.run(["pkill", "-9", "-f", "./sing-box"], capture_output=True)
+            stop_singbox()
             log_f = open("singbox.log", "wb")
             proc = subprocess.Popen(["./sing-box", "run", "-c", "config.json"], stdout=log_f, stderr=subprocess.STDOUT)
-            time.sleep(2)
 
+            if not wait_port(8080, 4.0) or proc.poll() is not None:
+                print(f"  ❌ [{name}] sing-box 启动失败", flush=True)
+                dump_singbox_tail()
+                stop_singbox(proc, log_f)
+                return None, None, "dead"
+
+            # 通过本地 sing-box (127.0.0.1:8080) 实测 Katabump
             try:
-                sub_env = os.environ.copy()
-                sub_env["USERS_JSON"] = json.dumps([{"username": acc["email"], "password": acc["password"]}])
-                sub_env["IS_PROXY"] = "true"
-                res = subprocess.run(
-                    "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
-                    shell=True, env=sub_env
+                resp = requests.get(
+                    KATABUMP_URL,
+                    proxies=LOCAL_PROXY,
+                    timeout=(8, 12),
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
                 )
-                return res.returncode == 0
-            finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
-                subprocess.run(["pkill", "-9", "-f", "./sing-box"], capture_output=True)
-                log_f.close()
-                time.sleep(0.5)
+                code = resp.status_code
+                if code == 200 or (allow_challenge and code in (302, 403)):
+                    print(f"  ✅ [{name}] Katabump 连通成功 (HTTP {code})，启动 Chrome！", flush=True)
+                    return proc, log_f, f"http_{code}"
+                if code in (302, 403):
+                    print(f"  ⚠️ [{name}] Katabump 返回 HTTP {code} (CF 挑战页)，暂存备选", flush=True)
+                    stop_singbox(proc, log_f)
+                    return None, None, f"http_{code}"
+                print(f"  ❌ [{name}] Katabump 返回异常状态码 HTTP {code}，跳过", flush=True)
+                stop_singbox(proc, log_f)
+                return None, None, "dead"
+            except Exception as e:
+                print(f"  ❌ [{name}] 无法通过节点连接 Katabump ({type(e).__name__})，跳过", flush=True)
+                dump_singbox_tail(3)
+                stop_singbox(proc, log_f)
+                return None, None, "dead"
+
+        def run_app_single(acc, use_proxy=True):
+            sub_env = os.environ.copy()
+            sub_env["USERS_JSON"] = json.dumps([{"username": acc["email"], "password": acc["password"]}])
+            sub_env["IS_PROXY"] = "true" if use_proxy else "false"
+            res = subprocess.run(
+                "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
+                shell=True, env=sub_env
+            )
+            return res.returncode == 0
 
         proxy_cursor = 0
         dead_indices = set()
@@ -209,17 +364,16 @@ jobs:
 
             if is_in_cooldown(email):
                 print("⏳ 冷却期中，直接跳过...", flush=True)
-                sub_env = os.environ.copy()
-                sub_env["USERS_JSON"] = json.dumps([{"username": email, "password": acc["password"]}])
-                sub_env["IS_PROXY"] = "false"
-                subprocess.run("xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py", shell=True, env=sub_env)
+                run_app_single(acc, use_proxy=False)
                 continue
 
             acc_ok = False
             checked = 0
             chrome_tries = 0
+            cf_candidates = []
 
-            while checked < len(proxies_list) and chrome_tries < 8:
+            # 第一轮：优先找 HTTP 200 直通节点
+            while checked < len(proxies_list) and chrome_tries < MAX_CHROME_TRIES:
                 idx = proxy_cursor % len(proxies_list)
                 proxy_cursor += 1
                 checked += 1
@@ -227,32 +381,51 @@ jobs:
                     continue
 
                 p = proxies_list[idx]
-                print(f"🔍 [{checked}/{len(proxies_list)}] 探测节点 #{idx+1}: {p.get('name', 'Node')}", flush=True)
-                probe_res = probe_node_like_lunes(p)
-                if not probe_res:
-                    dead_indices.add(idx)
+                print(f"🔍 [{checked}/{len(proxies_list)}] 测试节点 #{idx+1} ({p.get('type')}): {p.get('name', 'Node')}", flush=True)
+                proc, log_f, status = start_singbox_and_probe(p, allow_challenge=False)
+                if proc is None:
+                    if status in ("dead", "unsupported"):
+                        dead_indices.add(idx)
+                    elif status in ("http_302", "http_403"):
+                        cf_candidates.append(idx)
                     continue
 
                 chrome_tries += 1
                 print(f"🚀 第 {chrome_tries} 次启动 Chrome 执行 app.py...", flush=True)
-                if run_with_singbox(p, acc):
-                    print(f"🎉 账号 {email} 在节点 [{p.get('name')}] 上成功！", flush=True)
-                    if idx not in good_indices:
-                        good_indices.append(idx)
-                    acc_ok = True
-                    break
-                else:
-                    print(f"⚠️ 节点 [{p.get('name')}] 运行失败，换下一个节点...", flush=True)
-
-            # 若前面有跑通的黄金节点，最后保底复用一次
-            if not acc_ok and good_indices:
-                for idx in good_indices:
-                    p = proxies_list[idx]
-                    print(f"♻️ 保底复用已验证成功的节点 #{idx+1}: {p.get('name')}", flush=True)
-                    if run_with_singbox(p, acc):
-                        print(f"🎉 账号 {email} 在保底节点上成功！", flush=True)
+                try:
+                    if run_app_single(acc, use_proxy=True):
+                        print(f"🎉 账号 {email} 在节点 [{p.get('name')}] 上成功！", flush=True)
+                        if idx not in good_indices:
+                            good_indices.append(idx)
                         acc_ok = True
                         break
+                    else:
+                        print(f"⚠️ 节点 [{p.get('name')}] 运行失败，换下一个节点...", flush=True)
+                        dump_singbox_tail(6)
+                finally:
+                    stop_singbox(proc, log_f)
+
+            # 第二轮保底：尝试前面跑通的黄金节点 + 返回 403/302 的节点
+            if not acc_ok:
+                fallback = good_indices + [i for i in cf_candidates if i not in good_indices]
+                for idx in fallback:
+                    if chrome_tries >= MAX_CHROME_TRIES:
+                        break
+                    p = proxies_list[idx]
+                    print(f"♻️ 保底尝试节点 #{idx+1}: {p.get('name')}", flush=True)
+                    proc, log_f, _ = start_singbox_and_probe(p, allow_challenge=True)
+                    if proc is None:
+                        continue
+                    chrome_tries += 1
+                    try:
+                        if run_app_single(acc, use_proxy=True):
+                            print(f"🎉 账号 {email} 在保底节点上成功！", flush=True)
+                            acc_ok = True
+                            break
+                        else:
+                            dump_singbox_tail(6)
+                    finally:
+                        stop_singbox(proc, log_f)
 
             if not acc_ok:
                 failed_accounts.append(email)
