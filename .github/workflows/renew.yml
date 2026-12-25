@@ -35,52 +35,64 @@ jobs:
         pip install seleniumbase requests
         seleniumbase install chromedriver
 
-    - name: Start Proxy (sing-box via Codeberg YAML)
+    - name: 🚀 运行续期任务（Codeberg 多节点自动故障转移）
       env:
         CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
         CODEBERG_FILE_URL: ${{ secrets.CODEBERG_FILE_URL }}
         PROXY_URL: ${{ secrets.PROXY_URL }}
-        PROXY_CHAIN_URL: ${{ secrets.PROXY_CHAIN_URL }}
+        USERS_JSON: ${{ secrets.USERS_JSON }}
+        TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        PROXY_SERVER: http://127.0.0.1:8080
+        IS_PROXY: "true"
+        # 屏蔽仓库自带的 pool.json，防止 app.py 内部私自重启并覆盖 sing-box 配置
+        POOL_FILE: /tmp/no_pool.json
       run: |
         python3 -m pip install -q pyyaml requests pysocks
 
+        if [ ! -f "./sing-box" ]; then
+          SINGBOX_VER="1.13.16"
+          echo "Downloading sing-box v${SINGBOX_VER}..."
+          wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
+          tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
+          mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
+          chmod +x ./sing-box
+        fi
+
         python3 -u - << 'EOF'
-        import os, sys, json, yaml, requests
-        from concurrent.futures import ThreadPoolExecutor
+        import os, sys, json, yaml, requests, subprocess, time
 
         token = os.environ.get("CODEBERG_TOKEN", "").strip()
         url = os.environ.get("CODEBERG_FILE_URL", "").strip()
-        fallback_proxy = os.environ.get("PROXY_URL", "").strip()
+        TARGET_URL = "https://dashboard.katabump.com/auth/login"
 
-        if not token or not url:
-            if fallback_proxy:
-                print("ℹ️ 未配置 Codeberg，沿用原 PROXY_URL。", flush=True)
-                sys.exit(0)
-            print("⚠️ 未配置 Codeberg 且未配置 PROXY_URL，跳过 sing-box。", flush=True)
-            sys.exit(0)
-
-        print("📥 正在从 Codeberg 拉取 hy.yaml 节点列表...", flush=True)
-        try:
-            r = requests.get(
-                url,
-                headers={"Authorization": f"token {token}", "Accept": "application/json, text/plain, */*"},
-                timeout=(5, 10)
-            )
-            r.raise_for_status()
-            data = yaml.safe_load(r.text) or {}
-            proxies_list = data.get("proxies", [])
-        except Exception as e:
-            print(f"❌ 拉取/解析 Codeberg hy.yaml 失败: {e}", flush=True)
-            sys.exit(1 if not fallback_proxy else 0)
+        proxies_list = []
+        if token and url:
+            print("📥 正在从 Codeberg 获取 hy.yaml 节点列表...", flush=True)
+            try:
+                r = requests.get(
+                    url,
+                    headers={"Authorization": f"token {token}", "Accept": "application/json, text/plain, */*"},
+                    timeout=(5, 10)
+                )
+                r.raise_for_status()
+                data = yaml.safe_load(r.text) or {}
+                proxies_list = data.get("proxies", [])
+            except Exception as e:
+                print(f"❌ Codeberg 获取失败: {e}", flush=True)
+                sys.exit(1)
 
         if not proxies_list:
-            print("⚠️ hy.yaml 中 proxies 为空。", flush=True)
-            sys.exit(1 if not fallback_proxy else 0)
+            print("⚠️ 未从 Codeberg 获取到节点，尝试直接运行 app.py...", flush=True)
+            os.environ["IS_PROXY"] = "false"
+            res = subprocess.run("xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py", shell=True)
+            sys.exit(res.returncode)
 
-        print(f"🔍 共读取到 {len(proxies_list)} 个代理，开始并发测活（凑够 5 个即停）...", flush=True)
+        print(f"📋 共加载 {len(proxies_list)} 个家宽节点，找到可用节点将立即开跑...", flush=True)
 
-        def check_node(item):
-            idx, p = item
+        success = False
+
+        for idx, p in enumerate(proxies_list, 1):
             name = p.get("name", f"Node-{idx}")
             ptype = str(p.get("type", "http")).lower()
             server = p.get("server")
@@ -90,132 +102,87 @@ jobs:
             tls = bool(p.get("tls", False))
 
             if not server or not port:
-                return None, None, f"[{idx}/{len(proxies_list)}] {name}: ⚠️ 缺少 server/port 跳过"
+                continue
 
-            if ptype in ("socks", "socks5"):
-                req_scheme, uri_scheme = "socks5h", "socks5"
-            else:
-                req_scheme = uri_scheme = "https" if tls else "http"
-
+            req_scheme = "socks5h" if ptype in ("socks", "socks5") else ("https" if tls else "http")
             auth = f"{user}:{pwd}@" if (user or pwd) else ""
-            req_url = f"{req_scheme}://{auth}{server}:{port}"
-            uri_url = f"{uri_scheme}://{auth}{server}:{port}"
-            test_proxies = {"http": req_url, "https": req_url}
+            test_proxy_url = f"{req_scheme}://{auth}{server}:{port}"
 
+            print(f"\n==================================================", flush=True)
+            print(f"🔍 [{idx}/{len(proxies_list)}] 测试节点: {name} ({server}:{port})", flush=True)
+
+            # 1. 快速连通性验证（连目标站；CF 返回 403 也代表隧道已通，仅超时/5xx 淘汰）
             try:
-                ip_resp = requests.get("https://ipv4.icanhazip.com", proxies=test_proxies, timeout=(4, 5))
-                ip_text = ip_resp.text.strip()
-                if ip_resp.status_code != 200 or not ip_text:
-                    return None, None, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ❌ IP 探测异常 ({ip_resp.status_code})"
-
-                kb_resp = requests.get(
-                    "https://dashboard.katabump.com/auth/login",
-                    proxies=test_proxies,
+                t_resp = requests.get(
+                    TARGET_URL,
+                    proxies={"http": test_proxy_url, "https": test_proxy_url},
                     timeout=(4, 6),
                     allow_redirects=False,
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
                 )
-                if kb_resp.status_code >= 500:
-                    return None, None, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ❌ 目标返回 {kb_resp.status_code}"
-
-                node_obj = {
-                    "name": name,
-                    "type": ptype,
-                    "server": server,
-                    "port": int(port),
-                    "username": user,
-                    "password": pwd,
-                    "tls": tls,
-                }
-                return node_obj, uri_url, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ✅ 可用 (IP: {ip_text}, HTTP {kb_resp.status_code})"
+                if t_resp.status_code >= 500:
+                    print(f"❌ 目标响应异常 ({t_resp.status_code})，跳过此节点。", flush=True)
+                    continue
+                print(f"✅ 目标站可达 (HTTP {t_resp.status_code})！启动本地 sing-box...", flush=True)
             except Exception as e:
-                return None, None, f"[{idx}/{len(proxies_list)}] {name} ({server}:{port}): ❌ 超时/失败 ({type(e).__name__})"
+                print(f"❌ 节点连接失败/超时 ({type(e).__name__})，跳过此节点。", flush=True)
+                continue
 
-        healthy_nodes = []
-        first_proxy_url = None
-        BATCH_SIZE = 8
-        MAX_NEEDED = 5
+            # 2. 生成单节点 config.json
+            if ptype in ("socks", "socks5"):
+                outbound = {"type": "socks", "tag": "proxy", "server": server, "server_port": int(port), "version": "5"}
+            else:
+                outbound = {"type": "http", "tag": "proxy", "server": server, "server_port": int(port)}
+            if user: outbound["username"] = user
+            if pwd: outbound["password"] = pwd
+            if tls: outbound["tls"] = {"enabled": True}
 
-        for start in range(0, len(proxies_list), BATCH_SIZE):
-            batch = list(enumerate(proxies_list[start:start + BATCH_SIZE], start + 1))
-            with ThreadPoolExecutor(max_workers=BATCH_SIZE) as ex:
-                results = list(ex.map(check_node, batch))
-            for node_obj, uri_url, msg in results:
-                print(msg, flush=True)
-                if node_obj:
-                    healthy_nodes.append(node_obj)
-                    if not first_proxy_url:
-                        first_proxy_url = uri_url
-            if len(healthy_nodes) >= MAX_NEEDED:
-                print(f"✨ 已收集到 {len(healthy_nodes)} 个可用节点，提前结束测活！", flush=True)
+            config = {
+                "log": {"level": "info", "timestamp": True},
+                "inbounds": [{"type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": 8080}],
+                "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+                "route": {"final": "proxy"}
+            }
+            with open("config.json", "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2, ensure_ascii=False)
+
+            # 3. 启动 sing-box 并立刻执行 app.py
+            log_f = open("singbox.log", "ab")
+            proc = subprocess.Popen(["./sing-box", "run", "-c", "config.json"], stdout=log_f, stderr=subprocess.STDOUT)
+            time.sleep(2)
+
+            if proc.poll() is not None:
+                log_f.close()
+                print("❌ sing-box 启动失败，换下一个节点...", flush=True)
+                continue
+
+            print("🚀 调用 app.py 执行续期...", flush=True)
+            run_res = subprocess.run(
+                "xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' python3 -u app.py",
+                shell=True
+            )
+
+            # 4. 清理 sing-box 进程释放 8080 端口
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+            log_f.close()
+            time.sleep(0.5)
+
+            if run_res.returncode == 0:
+                print(f"\n🎉 节点 [{name}] 执行成功！结束任务。", flush=True)
+                success = True
                 break
+            else:
+                print(f"\n⚠️ 节点 [{name}] 运行失败（退出码 {run_res.returncode}），切换下一个家宽重试...", flush=True)
 
-        if not healthy_nodes:
-            print("❌ hy.yaml 中所有节点均未能通过连通性测试！", flush=True)
+        if not success:
+            print("\n❌ 所有节点均尝试完毕，未能完成续期。", flush=True)
             sys.exit(1)
-
-        with open("pool.json", "w", encoding="utf-8") as f:
-            json.dump(healthy_nodes, f, indent=2, ensure_ascii=False)
-
-        print(f"🎉 已筛出 {len(healthy_nodes)} 个可用节点写入 pool.json。", flush=True)
-        github_env = os.environ.get("GITHUB_ENV")
-        if github_env and first_proxy_url:
-            print(f"::add-mask::{first_proxy_url}", flush=True)
-            with open(github_env, "a", encoding="utf-8") as f:
-                f.write(f"PROXY_URL={first_proxy_url}\n")
         EOF
-
-        # 读取刚写入 GITHUB_ENV 的 PROXY_URL（若没配 Codeberg 则用 secrets.PROXY_URL）
-        EFFECTIVE_PROXY_URL="${PROXY_URL}"
-        if [ -f "$GITHUB_ENV" ]; then
-          env_proxy=$(grep '^PROXY_URL=' "$GITHUB_ENV" | tail -n1 | cut -d'=' -f2- || true)
-          if [ -n "$env_proxy" ]; then
-            EFFECTIVE_PROXY_URL="$env_proxy"
-            export PROXY_URL="$env_proxy"
-          fi
-        fi
-
-        if [ -z "$EFFECTIVE_PROXY_URL" ]; then
-          echo "PROXY_URL not set, skipping sing-box setup."
-          exit 0
-        fi
-
-        SINGBOX_VER="1.13.16"
-        echo "Downloading sing-box v${SINGBOX_VER}..."
-        wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
-        tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
-        mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
-        chmod +x ./sing-box
-        echo "Generating sing-box config from PROXY_URL..."
-        python proxy_handler.py
-        echo "Starting sing-box..."
-        nohup ./sing-box run -c config.json > singbox.log 2>&1 &
-        sleep 5
-        echo "--- singbox.log ---"
-        cat singbox.log || true
-        echo "--- health check ---"
-        if ! pgrep -f "./sing-box" > /dev/null; then
-          echo "❌ sing-box process not running"
-          exit 1
-        fi
-        echo "✅ sing-box process alive"
-        (command -v ss >/dev/null && ss -tlnp 2>/dev/null | grep 8080) || echo "(ss unavailable)"
-        echo "--- proxy connectivity test ---"
-        if curl -sS -m 20 -x http://127.0.0.1:8080 https://ipv4.icanhazip.com; then
-          echo ""
-          echo "  <- proxy OK"
-          grep -iE "urltest|selected|node-|ERROR" singbox.log | tail -8 || true
-        else
-          echo ""
-          if python3 -c "import json; pool=json.load(open('pool.json')); exit(0 if any(n.get('server') and n.get('port') for n in pool) else 1)" 2>/dev/null; then
-            echo "⚠️ Initial proxy probe failed, but pool.json contains backup nodes."
-            echo "   Proceeding to app.py which will rotate through and pin pool nodes..."
-          else
-            echo "❌ proxy connect FAILED"
-            cat singbox.log || true
-            exit 1
-          fi
-        fi
+        
     # [根因] 把本次 run 更新后的 renew_state.json 存回（run_id 唯一键，供下次 restore）。
     # always(): 即使续期失败也留续状态，避免重跑挖掉已续记记录。
     - name: Save renew-state cache
